@@ -1,0 +1,23 @@
+@import "tailwindcss";
+
+body {
+  @apply bg-black text-white antialiased;
+}
+
+.heist-gradient {
+  background: radial-gradient(circle at top, #ef4444 0, transparent 55%),
+    radial-gradient(circle at bottom, #1f2937 0, transparent 55%);
+}
+
+.heist-card {
+  @apply bg-zinc-950/70 border border-red-700/40 rounded-2xl shadow-[0_0_40px_rgba(239,68,68,0.35)];
+}
+
+.heist-button-primary {
+  @apply inline-flex items-center justify-center rounded-full bg-red-600 px-5 py-2.5 text-sm font-semibold tracking-wide text-white transition hover:bg-red-500 hover:shadow-[0_0_25px_rgba(248,113,113,0.6)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 focus-visible:ring-offset-2 focus-visible:ring-offset-black disabled:opacity-60 disabled:cursor-not-allowed;
+}
+
+.heist-button-ghost {
+  @apply inline-flex items-center justify-center rounded-full border border-red-600/60 bg-transparent px-4 py-2 text-xs font-medium uppercase tracking-[0.2em] text-red-400 transition hover:border-red-400 hover:text-red-300;
+}
+
