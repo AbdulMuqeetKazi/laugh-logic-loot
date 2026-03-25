@@ -5,7 +5,6 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import {
   collection,
-  addDoc,
   getDocs,
   deleteDoc,
   doc,
@@ -15,6 +14,8 @@ import {
   serverTimestamp,
   setDoc,
   onSnapshot,
+  writeBatch,
+  runTransaction,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { useAuth } from '@/context/AuthContext';
@@ -58,6 +59,7 @@ export default function AdminPage() {
   const router = useRouter();
   const [questions, setQuestions] = useState<QuestionDoc[]>([]);
   const [loading, setLoading] = useState(true);
+  const [questionError, setQuestionError] = useState<string | null>(null);
   const [newQuestion, setNewQuestion] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -80,6 +82,76 @@ export default function AdminPage() {
   const [newCorrectC, setNewCorrectC] = useState('');
 
   const isAdmin = role === 'admin';
+
+  const parseOptions = (raw: string): string[] => {
+    // Split strictly by newline (textarea is multiline). Handle Windows \r\n too.
+    return raw
+      .split(/\r?\n/g)
+      .map((opt) => opt.trim())
+      .filter((opt) => opt.length > 0);
+  };
+
+  const isValidQuestionForDisplay = (data: Record<string, unknown>): boolean => {
+    const hasStr = (k: string) => typeof data[k] === 'string' && (data[k] as string).trim().length > 0;
+    const isStringArray = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === 'string');
+
+    if (!hasStr('question')) return false;
+    if (!hasStr('python_code')) return false;
+    if (!hasStr('c_code')) return false;
+    if (!isStringArray(data.options_python)) return false;
+    if (!isStringArray(data.options_c)) return false;
+    if (!hasStr('correct_python')) return false;
+    if (!hasStr('correct_c')) return false;
+    if (typeof data.order !== 'number' || !Number.isFinite(data.order)) return false;
+    if (typeof data.marks !== 'number' || !Number.isFinite(data.marks) || data.marks <= 0) return false;
+
+    const optionsPython = data.options_python as string[];
+    const optionsC = data.options_c as string[];
+    const correctPython = (data.correct_python as string).trim();
+    const correctC = (data.correct_c as string).trim();
+    if (optionsPython.length < 2 || optionsC.length < 2) return false;
+    if (!optionsPython.includes(correctPython)) return false;
+    if (!optionsC.includes(correctC)) return false;
+
+    return true;
+  };
+
+  const normalizeQuestionOrders = useCallback(async () => {
+    // Ensures orders are always unique and sequential (1..n).
+    const snap = await getDocs(collection(db, 'questions'));
+    const items = snap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const order = typeof data.order === 'number' && Number.isFinite(data.order) ? (data.order as number) : null;
+      const createdAt = data.createdAt as { seconds?: number } | undefined;
+      const createdAtSeconds = typeof createdAt?.seconds === 'number' ? createdAt.seconds : null;
+      return { ref: d.ref, id: d.id, order, createdAtSeconds };
+    });
+
+    items.sort((a, b) => {
+      const ao = a.order ?? Number.MAX_SAFE_INTEGER;
+      const bo = b.order ?? Number.MAX_SAFE_INTEGER;
+      if (ao !== bo) return ao - bo;
+      const ac = a.createdAtSeconds ?? Number.MAX_SAFE_INTEGER;
+      const bc = b.createdAtSeconds ?? Number.MAX_SAFE_INTEGER;
+      if (ac !== bc) return ac - bc;
+      return a.id.localeCompare(b.id);
+    });
+
+    const batch = writeBatch(db);
+    let changed = false;
+    for (let i = 0; i < items.length; i++) {
+      const desired = i + 1;
+      if (items[i].order !== desired) {
+        batch.update(items[i].ref, { order: desired });
+        changed = true;
+      }
+    }
+    if (changed) await batch.commit();
+
+    // Keep an atomic counter doc in sync for future unique allocations.
+    const metaRef = doc(db, 'meta', 'questions');
+    await setDoc(metaRef, { maxOrder: items.length, updatedAt: serverTimestamp() }, { merge: true });
+  }, []);
 
   useEffect(() => {
     if (!isAdmin) return;
@@ -203,55 +275,6 @@ export default function AdminPage() {
     return () => unsub();
   }, [isAdmin]);
 
-  const fetchQuestions = useCallback(async () => {
-    const q = query(
-      collection(db, 'questions'),
-      orderBy('order', 'asc')
-    );
-    const snap = await getDocs(q);
-    const docs: QuestionDoc[] = snap.docs.map((d) => {
-      const data = d.data() as Record<string, unknown>;
-      const order = typeof data.order === 'number' ? (data.order as number) : undefined;
-      const question = typeof data.question === 'string' ? data.question : '';
-      const pythonCode = typeof data.python_code === 'string' ? data.python_code : '';
-      const cCode = typeof data.c_code === 'string' ? data.c_code : '';
-      const marks = typeof data.marks === 'number' && Number.isFinite(data.marks) ? data.marks : undefined;
-
-      const optionsPythonRaw = data.options_python;
-      const optionsCRaw = data.options_c;
-
-      const options_python =
-        Array.isArray(optionsPythonRaw) && optionsPythonRaw.every((v) => typeof v === 'string')
-          ? (optionsPythonRaw as string[])
-          : [];
-      const options_c =
-        Array.isArray(optionsCRaw) && optionsCRaw.every((v) => typeof v === 'string')
-          ? (optionsCRaw as string[])
-          : [];
-
-      const correct_python = typeof data.correct_python === 'string' ? data.correct_python : undefined;
-      const correct_c = typeof data.correct_c === 'string' ? data.correct_c : undefined;
-
-      return {
-        id: d.id,
-        question,
-        order,
-        marks,
-        python_code: pythonCode,
-        c_code: cCode,
-        options_python,
-        options_c,
-        correct_python,
-        correct_c,
-        createdAt: data.createdAt,
-      };
-    });
-    const ordered = docs
-      .slice()
-      .sort((a, b) => (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER));
-    setQuestions(ordered);
-  }, []);
-
   useEffect(() => {
     if (authLoading) return;
     if (!user) {
@@ -264,12 +287,44 @@ export default function AdminPage() {
   }, [authLoading, user, role, router]);
 
   useEffect(() => {
-    if (!isAdmin) {
-      setLoading(false);
-      return;
-    }
-    void fetchQuestions().finally(() => setLoading(false));
-  }, [isAdmin, fetchQuestions]);
+    if (!isAdmin) return;
+    setLoading(true);
+    setQuestionError(null);
+
+    const q = query(collection(db, 'questions'), orderBy('order', 'asc'));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const next: QuestionDoc[] = [];
+        for (const d of snap.docs) {
+          const data = d.data() as Record<string, unknown>;
+          if (!isValidQuestionForDisplay(data)) continue;
+          next.push({
+            id: d.id,
+            question: data.question as string,
+            order: data.order as number,
+            marks: data.marks as number,
+            python_code: data.python_code as string,
+            c_code: data.c_code as string,
+            options_python: data.options_python as string[],
+            options_c: data.options_c as string[],
+            correct_python: data.correct_python as string,
+            correct_c: data.correct_c as string,
+            createdAt: data.createdAt,
+          });
+        }
+        setQuestions(next);
+        setLoading(false);
+      },
+      (error) => {
+        console.error('Questions snapshot error:', error);
+        setQuestionError(error?.message ?? 'Failed to load questions.');
+        setLoading(false);
+      }
+    );
+
+    return () => unsub();
+  }, [isAdmin]);
 
   useEffect(() => {
     if (gameConfig?.duration != null) {
@@ -277,51 +332,99 @@ export default function AdminPage() {
     }
   }, [gameConfig?.duration]);
 
-  const parseOptions = (raw: string): string[] => {
-    return raw
-      .split(/[\n,]/g)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  };
-
   const handleAddQuestion = async (e: React.FormEvent) => {
     e.preventDefault();
+    setQuestionError(null);
+
     const q = newQuestion.trim();
     const pythonCode = newPythonCode.trim();
     const cCode = newCCode.trim();
-    const optionsPython = parseOptions(newOptionsPythonRaw);
-    const optionsC = parseOptions(newOptionsCRaw);
+    const optionsPythonArray = parseOptions(newOptionsPythonRaw);
+    const optionsCArray = parseOptions(newOptionsCRaw);
     const correctPython = newCorrectPython.trim();
     const correctC = newCorrectC.trim();
     const marks = Number(newMarks);
-    if (!Number.isInteger(marks) || marks < 0) return;
 
-    const currentMaxOrder = questions.reduce((max, item) => {
-      return typeof item.order === 'number' ? Math.max(max, item.order) : max;
-    }, 0);
-    const nextOrder = currentMaxOrder + 1;
+    // STRICT validation (block save + visible message)
+    const fail = (msg: string) => {
+      setQuestionError(msg);
+      window.alert(msg);
+    };
+    const normalize = (str: string) => str.trim().replace(/\s+/g, ' ');
 
-    if (!q) return;
-    if (!pythonCode || !cCode) return;
-    if (optionsPython.length < 2 || !correctPython) return;
-    if (optionsC.length < 2 || !correctC) return;
-    if (!optionsPython.includes(correctPython)) return;
-    if (!optionsC.includes(correctC)) return;
+    // Debug logs (requested)
+    console.log({ options_python: optionsPythonArray, correct_python: correctPython });
+    console.log({ options_c: optionsCArray, correct_c: correctC });
+
+    if (!q) return fail('Question must not be empty.');
+    if (!pythonCode) return fail('python_code must not be empty.');
+    if (!cCode) return fail('c_code must not be empty.');
+    if (optionsPythonArray.length < 2) return fail('options_python must have at least 2 items.');
+    if (optionsCArray.length < 2) return fail('options_c must have at least 2 items.');
+    if (!correctPython) return fail('correct_python must not be empty.');
+    if (!correctC) return fail('correct_c must not be empty.');
+
+    // Compare with normalization (without changing stored values)
+    const normalizedOptionsPython = optionsPythonArray.map(normalize);
+    const normalizedCorrectPython = normalize(correctPython);
+    if (!normalizedOptionsPython.includes(normalizedCorrectPython)) {
+      return fail('correct_python must match one of the options.');
+    }
+
+    const normalizedOptionsC = optionsCArray.map(normalize);
+    const normalizedCorrectC = normalize(correctC);
+    if (!normalizedOptionsC.includes(normalizedCorrectC)) {
+      return fail('correct_c must match one of the options.');
+    }
+    if (!Number.isFinite(marks) || marks <= 0) return fail('marks must be a number greater than 0.');
 
     setSubmitting(true);
     try {
-      await addDoc(collection(db, 'questions'), {
-        order: nextOrder,
-        marks,
-        question: q,
-        python_code: pythonCode,
-        options_python: optionsPython,
-        correct_python: correctPython,
-        c_code: cCode,
-        options_c: optionsC,
-        correct_c: correctC,
-        createdAt: serverTimestamp(),
+      // Requirement: fetch all existing questions first, compute max(order) + 1 (fallback path).
+      const existingSnap = await getDocs(collection(db, 'questions'));
+      let maxExistingOrder = 0;
+      for (const d of existingSnap.docs) {
+        const data = d.data() as Record<string, unknown>;
+        const o = typeof data.order === 'number' && Number.isFinite(data.order) ? (data.order as number) : null;
+        if (o != null) maxExistingOrder = Math.max(maxExistingOrder, o);
+      }
+
+      const metaRef = doc(db, 'meta', 'questions');
+      const newRef = doc(collection(db, 'questions')); // autoId
+
+      // Atomic allocation: ensures no duplicate order even with concurrent admins.
+      const allocatedOrder = await runTransaction(db, async (tx) => {
+        const metaSnap = await tx.get(metaRef);
+        const metaData = metaSnap.exists() ? (metaSnap.data() as Record<string, unknown>) : {};
+        const metaMax =
+          typeof metaData.maxOrder === 'number' && Number.isFinite(metaData.maxOrder)
+            ? (metaData.maxOrder as number)
+            : 0;
+
+        const base = Math.max(metaMax, maxExistingOrder);
+        const nextOrder = base > 0 ? base + 1 : 1;
+
+        tx.set(metaRef, { maxOrder: nextOrder, updatedAt: serverTimestamp() }, { merge: true });
+        tx.set(newRef, {
+          question: q,
+          python_code: pythonCode,
+          c_code: cCode,
+          options_python: optionsPythonArray,
+          options_c: optionsCArray,
+          correct_python: correctPython,
+          correct_c: correctC,
+          marks,
+          order: nextOrder,
+          createdAt: serverTimestamp(),
+        });
+
+        return nextOrder;
       });
+
+      // If legacy data drift exists, normalize to keep 1..n.
+      // (This is fast for typical admin sizes and keeps sequences stable.)
+      await normalizeQuestionOrders();
+
       setNewQuestion('');
       setNewMarks('1');
       setNewPythonCode('');
@@ -330,7 +433,13 @@ export default function AdminPage() {
       setNewCCode('');
       setNewOptionsCRaw('');
       setNewCorrectC('');
-      await fetchQuestions();
+      setQuestionError(null);
+      void allocatedOrder;
+    } catch (err) {
+      console.error('Add question error:', err);
+      const msg = err instanceof Error ? err.message : 'Failed to add question.';
+      setQuestionError(msg);
+      window.alert(msg);
     } finally {
       setSubmitting(false);
     }
@@ -366,7 +475,12 @@ export default function AdminPage() {
     setDeletingId(id);
     try {
       await deleteDoc(doc(db, 'questions', id));
-      await fetchQuestions();
+      await normalizeQuestionOrders();
+    } catch (err) {
+      console.error('Delete question error:', err);
+      const msg = err instanceof Error ? err.message : 'Failed to delete question.';
+      setQuestionError(msg);
+      window.alert(msg);
     } finally {
       setDeletingId(null);
     }
@@ -657,6 +771,12 @@ export default function AdminPage() {
           style={{ background: 'rgba(20,20,30,0.6)', borderColor: 'rgba(255,255,255,0.1)' }}
         >
           <h2 className="text-xl font-bold text-white mb-4">Add New Question</h2>
+
+          {questionError && (
+            <div className="mb-4 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-200">
+              {questionError}
+            </div>
+          )}
   
           <form onSubmit={handleAddQuestion} className="space-y-4">
             <input
@@ -675,8 +795,8 @@ export default function AdminPage() {
               <input
                 id="marks"
                 type="number"
-                min={0}
-                step={1}
+                min={1}
+                step="any"
                 value={newMarks}
                 onChange={(e) => setNewMarks(e.target.value)}
                 className="w-40 rounded-lg border border-white/10 bg-black/40 px-3 py-2 text-white focus:outline-none focus:border-red-500"
@@ -771,7 +891,7 @@ export default function AdminPage() {
                 >
                   <div className="min-w-0 flex-1">
                     <p className="text-xs text-red-400/80">
-                      #{idx + 1} • Marks: {q.marks ?? '—'} • Order: {q.order ?? '—'}
+                      Question #{q.order ?? idx + 1} • Marks: {q.marks ?? '—'}
                     </p>
                     <p className="mt-1 text-sm text-white">{q.question}</p>
                   </div>
