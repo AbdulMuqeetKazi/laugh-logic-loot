@@ -24,7 +24,7 @@ type Question = {
   marks: number;
 };
 
-const TIMER_SECONDS = 45;
+const TIMER_SECONDS = 1800;
 
 function parseQuestionDoc(d: QueryDocumentSnapshot): Question | null {
   const data = d.data() as Record<string, unknown>;
